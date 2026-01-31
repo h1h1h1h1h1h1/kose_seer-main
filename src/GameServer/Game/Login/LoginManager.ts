@@ -1,0 +1,375 @@
+import { PacketBuilder } from '../../../shared/protocol/PacketBuilder';
+import { PacketMainLogin, PacketGameLogin, PacketCreateRole } from '../../Server/Packet/Send/Login';
+import { AccountRepository, SessionRepository, PlayerRepository } from '../../../DataBase';
+import { Logger } from '../../../shared/utils';
+import { IClientSession } from '../../Server/Packet/IHandler';
+import { PlayerManager } from '../Player/PlayerManager';
+import { OnlineTracker } from '../Player/OnlineTracker';
+import { MainLoginRspProto, CreateRoleRspProto } from '../../../shared/proto';
+
+/**
+ * 登录结果码 (与客户端 ParseLoginSocketError.as 保持一致)
+ */
+export enum LoginResult {
+  SUCCESS = 0,
+  SYSTEM_ERROR = 5001,           // 系统错误
+  ACCOUNT_EXISTS = 5002,         // 号码已被注册
+  PASSWORD_ERROR = 5003,         // 密码错误
+  NOT_ACTIVATED = 5004,          // 号码尚未激活
+  ACCOUNT_NOT_FOUND = 5005,      // 号码不存在
+  BANNED_PERMANENT = 5006,       // 号码被永久封停
+  BANNED_24H = 5007,             // 号码被24小时封停
+  PROTOCOL_ERROR = 5008,         // 协议不对
+  TOO_MANY_ATTEMPTS = 5009,      // 密码输错次数太多
+  INVALID_NICKNAME = 5010,       // 不合法的昵称
+  SERVER_MAINTENANCE = 5011,     // 服务器维护
+  INVALID_INVITE_CODE = 5012,    // 非法的邀请码
+  BANNED_PERMANENT_2 = 5013,     // 你的号码被永久封停
+  BANNED_24H_2 = 5014,           // 你的号码被24小时封停
+  BANNED_7D = 5015,              // 你的号码被7天封停
+  BANNED_14D = 5016,             // 你的号码被14天封停
+}
+
+/**
+ * 玩家信息接口
+ */
+export interface IPlayerData {
+  userID: number;
+  nickname: string;
+  level: number;
+  exp: number;
+  coins: number;
+  roleCreated: boolean;
+}
+
+/**
+ * 登录管理器
+ * 负责处理登录相关的业务逻辑
+ */
+export class LoginManager {
+  private _packetBuilder: PacketBuilder;
+  private _packetGameLogin: PacketGameLogin;
+  private _accountRepo: AccountRepository;
+  private _sessionRepo: SessionRepository;
+  private _playerRepo: PlayerRepository;
+  private _playerManager: PlayerManager;
+
+  constructor(packetBuilder: PacketBuilder) {
+    this._packetBuilder = packetBuilder;
+    this._packetGameLogin = new PacketGameLogin(packetBuilder);
+    this._accountRepo = new AccountRepository();
+    this._sessionRepo = new SessionRepository();
+    this._playerRepo = new PlayerRepository();
+    this._playerManager = PlayerManager.GetInstance(packetBuilder);
+  }
+
+  /**
+   * 发送Proto响应（没有Player实例时使用）
+   */
+  private sendProto(session: IClientSession, userID: number, proto: any): void {
+    const packet = this._packetBuilder.Build(
+      proto.getCmdId(),
+      userID,
+      proto.getResult(),
+      proto.serialize()
+    );
+    session.Socket.write(packet);
+  }
+
+  /**
+   * 处理主登录
+   * @param session 客户端会话
+   * @param userID 用户ID (米米号)
+   * @param passwordMD5 密码MD5
+   */
+  public async HandleMainLogin(session: IClientSession, userID: number, passwordMD5?: Buffer): Promise<void> {
+    try {
+      // 验证账号是否存在
+      const account = await this._accountRepo.FindAccountById(userID);
+      if (!account) {
+        Logger.Warn(`[LoginManager] 账号不存在: ${userID}`);
+        this.sendProto(session, userID, new MainLoginRspProto().setResult(LoginResult.SYSTEM_ERROR));
+        return;
+      }
+
+      // 验证密码
+      if (passwordMD5) {
+        const passwordStr = passwordMD5.toString('utf8').replace(/\0/g, '').trim();
+        if (passwordStr && account.passwordHash !== passwordStr) {
+          Logger.Warn(`[LoginManager] 密码错误: ${userID}`);
+          this.sendProto(session, userID, new MainLoginRspProto().setResult(LoginResult.PASSWORD_ERROR));
+          return;
+        }
+      }
+
+      // 检查账号状态
+      if (account.status !== 0) {
+        Logger.Warn(`[LoginManager] 账号状态异常: ${userID}, status=${account.status}`);
+        const banResult = this.getBanResultCode(account.status);
+        this.sendProto(session, userID, new MainLoginRspProto().setResult(banResult));
+        return;
+      }
+
+      // 创建会话
+      const ip = session.Address || '127.0.0.1';
+      const sessionInfo = await this._sessionRepo.CreateSession(userID, ip, 1);
+
+      // 更新最后登录时间
+      await this._accountRepo.UpdateLastLogin(userID, ip);
+
+      // 检查是否已创建角色
+      const roleCreated = account.roleCreated;
+
+      Logger.Info(`[LoginManager] 主登录成功（玩家上线，未进入服务器）: userID=${userID}, roleCreated=${roleCreated}`);
+      const proto = new MainLoginRspProto()
+        .setSession(sessionInfo.sessionKey)
+        .setRoleCreated(roleCreated);
+      this.sendProto(session, userID, proto);
+
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      Logger.Error(`[LoginManager] 登录失败: ${userID}`, error);
+      this.sendProto(session, userID, new MainLoginRspProto().setResult(LoginResult.SYSTEM_ERROR));
+    }
+  }
+
+  /**
+   * 处理邮箱登录
+   * @param session 客户端会话
+   * @param email 邮箱地址
+   * @param passwordMD5 密码MD5
+   */
+  public async HandleEmailLogin(session: IClientSession, email: string, passwordMD5?: Buffer): Promise<void> {
+    try {
+      // 1. 根据邮箱查找账号
+      const account = await this._accountRepo.FindByEmail(email);
+      if (!account) {
+        Logger.Warn(`[LoginManager] 邮箱账号不存在: ${email}`);
+        this.sendProto(session, 0, new MainLoginRspProto().setResult(LoginResult.SYSTEM_ERROR));
+        return;
+      }
+
+      const userID = account.id;
+      session.UserID = userID; // 设置session的UserID
+
+      // 2. 验证密码
+      if (passwordMD5) {
+        const passwordStr = passwordMD5.toString('utf8').replace(/\0/g, '').trim();
+        if (passwordStr && account.passwordHash !== passwordStr) {
+          Logger.Warn(`[LoginManager] 邮箱登录密码错误: ${email}`);
+          this.sendProto(session, userID, new MainLoginRspProto().setResult(LoginResult.PASSWORD_ERROR));
+          return;
+        }
+      }
+
+      // 3. 检查账号状态
+      if (account.status !== 0) {
+        Logger.Warn(`[LoginManager] 账号状态异常: ${userID}, status=${account.status}`);
+        const banResult = this.getBanResultCode(account.status);
+        this.sendProto(session, userID, new MainLoginRspProto().setResult(banResult));
+        return;
+      }
+
+      // 4. 创建会话
+      const ip = session.Address || '127.0.0.1';
+      const sessionInfo = await this._sessionRepo.CreateSession(userID, ip, 1);
+
+      // 5. 更新最后登录时间
+      await this._accountRepo.UpdateLastLogin(userID, ip);
+
+      // 6. 检查是否已创建角色
+      const roleCreated = account.roleCreated;
+
+      // 注意：不在这里创建 PlayerInstance
+      // PlayerInstance 应该在 CMD 1001 (LOGIN_IN) 时创建
+      // 这里只是验证账号密码，返回 session token
+
+      Logger.Info(`[LoginManager] 邮箱登录成功: userID=${userID}, email=${email}, roleCreated=${roleCreated}`);
+      const proto = new MainLoginRspProto()
+        .setSession(sessionInfo.sessionKey)
+        .setRoleCreated(roleCreated);
+      this.sendProto(session, userID, proto);
+
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      Logger.Error(`[LoginManager] 邮箱登录失败: ${email}`, error);
+      this.sendProto(session, 0, new MainLoginRspProto().setResult(LoginResult.SYSTEM_ERROR));
+    }
+  }
+
+  /**
+   * 根据账号状态获取封禁错误码
+   */
+  private getBanResultCode(status: number): LoginResult {
+    switch (status) {
+      case 1: return LoginResult.BANNED_24H;      // 24小时封停
+      case 2: return LoginResult.BANNED_7D;       // 7天封停
+      case 3: return LoginResult.BANNED_14D;      // 14天封停
+      case 4: return LoginResult.BANNED_PERMANENT; // 永久封停
+      default: return LoginResult.BANNED_PERMANENT;
+    }
+  }
+
+  /**
+   * 处理游戏登录
+   * @param session 客户端会话
+   * @param userID 用户ID
+   * @param sessionData 会话标识
+   */
+  public async HandleGameLogin(session: IClientSession, userID: number, sessionData?: Buffer): Promise<void> {
+    try {
+      let sessionKey: string | undefined;
+
+      // 提取会话标识 (前8字节)
+      if (sessionData && sessionData.length >= 8) {
+        sessionKey = sessionData.subarray(0, 8).toString('utf8').replace(/\0/g, '');
+      }
+
+      // 获取玩家数据
+      const player = await this._playerRepo.FindByUserId(userID);
+      if (!player) {
+        Logger.Warn(`[LoginManager] 玩家不存在: ${userID}`);
+        const proto = this._packetGameLogin.BuildProto({ userID, nick: '', coins: 0, energy: 0, vipLevel: 0, vipValue: 0, clothCount: 0, clothes: [], mapID: 0, posX: 0, posY: 0 } as any, sessionKey);
+        this.sendProto(session, userID, proto.setResult(LoginResult.SYSTEM_ERROR));
+        return;
+      }
+
+      // 更新登录次数
+      await this._playerRepo.IncrementLoginCount(userID);
+
+      // 随机登录地图（除新账号外）
+      // 新账号判断：mapID == 515 表示在新手地图，保持不变
+      // 老玩家：随机传送到 1-9 地图（排除mapID=2）
+      if (player.mapID !== 515) {
+        // 可选地图：1, 3, 4, 5, 6, 7, 8, 9（排除2）
+        const availableMaps = [1, 4, 5, 6, 7, 8, 9];
+        const randomMapId = availableMaps[Math.floor(Math.random() * availableMaps.length)];
+        player.mapID = randomMapId;
+        await this._playerRepo.UpdatePlayerMap(userID, randomMapId);
+        Logger.Info(`[LoginManager] 老玩家随机登录地图: userID=${userID}, mapID=${randomMapId}`);
+      } else {
+        Logger.Info(`[LoginManager] 新玩家保持新手地图: userID=${userID}, mapID=515`);
+      }
+
+      // 创建Player实例
+      const playerInstance = await this._playerManager.CreatePlayer(session, userID, player.nick);
+
+      // 更新在线追踪系统的地图信息
+      OnlineTracker.Instance.UpdatePlayerMap(userID, player.mapID, 0);
+      Logger.Info(`[LoginManager] 更新在线追踪地图: userID=${userID}, mapID=${player.mapID}`);
+
+      Logger.Info(`[LoginManager] 游戏登录成功: userID=${userID}, nick=${player.nick}`);
+      
+      // 构建登录响应
+      const proto = this._packetGameLogin.BuildProto(player, sessionKey);
+      
+      Logger.Debug(`[LoginManager] 发送登录响应: loginCnt=${proto.loginCnt}, timeLimit=${proto.timeLimit}, mapId=${proto.mapId}, curStage=${proto.curStage}, maxStage=${proto.maxStage}, curFreshStage=${proto.curFreshStage}, maxFreshStage=${proto.maxFreshStage}`);
+      Logger.Debug(`[LoginManager] regTime=${proto.regTime} (${new Date(proto.regTime * 1000).toISOString()}), userId=${proto.userId}, nick=${proto.nickname}`);
+      
+      // 加载任务数据并填充到 Proto
+      proto.taskList = playerInstance.TaskManager.TaskData.GetTaskStatusArray();
+      
+      Logger.Debug(`[LoginManager] 任务数据: 共${playerInstance.TaskManager.TaskData.TaskList.size}个任务`);
+      
+      // 加载精灵数据并填充到 Proto（所有精灵，包括背包和仓库）
+      const allPets = playerInstance.PetManager.PetData.PetList;
+      Logger.Debug(`[LoginManager] PetData.PetList 总数: ${allPets.length}`);
+      
+      if (allPets.length > 0) {
+        Logger.Debug(`[LoginManager] 所有精灵列表: ${JSON.stringify(allPets.map(p => ({
+          petId: p.petId,
+          level: p.level,
+          isInBag: p.isInBag,
+          catchTime: p.catchTime
+        })))}`);
+      }
+      
+      proto.petList = playerInstance.PetManager.GetPetProtoList(playerInstance.PetManager.PetData.PetList);
+      
+      Logger.Info(`[LoginManager] 精灵数据: 共${allPets.length}个精灵（包括背包和仓库）`);
+      if (allPets.length > 0) {
+        Logger.Info(`[LoginManager] 精灵列表: ${allPets.map(p => `${p.petId}(Lv${p.level},${p.isInBag ? '背包' : '仓库'},CT:0x${p.catchTime.toString(16)})`).join(', ')}`);
+      } else {
+        Logger.Warn(`[LoginManager] 玩家没有精灵！UserID=${userID}`);
+      }
+
+      // 发送响应
+      await playerInstance.SendPacket(proto);
+
+      // 登录后处理：调用各Manager的OnLogin方法
+      await playerInstance.OnLogin();
+
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      Logger.Error(`[LoginManager] 游戏登录失败: ${userID}`, error);
+      const proto = this._packetGameLogin.BuildProto({ userID, nick: '', coins: 0, energy: 0, vipLevel: 0, vipValue: 0, clothCount: 0, clothes: [], mapID: 0, posX: 0, posY: 0 } as any, undefined);
+      this.sendProto(session, userID, proto.setResult(LoginResult.SYSTEM_ERROR));
+    }
+  }
+
+  /**
+   * 获取玩家数据
+   */
+  public async GetPlayer(userID: number): Promise<IPlayerData | null> {
+    try {
+      const player = await this._playerRepo.FindByUserId(userID);
+      if (!player) return null;
+
+      return {
+        userID: player.userID,
+        nickname: player.nick,
+        level: 1,
+        exp: 0,
+        coins: player.coins,
+        roleCreated: true,
+      };
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      Logger.Error(`[LoginManager] 获取玩家数据失败: ${userID}`, error);
+      return null;
+    }
+  }
+
+  /**
+   * 创建玩家
+   * @param session 客户端会话
+   * @param userID 用户ID
+   * @param nickname 昵称
+   * @param color 颜色
+   */
+  public async CreatePlayer(session: IClientSession, userID: number, nickname: string, color: number = 0): Promise<void> {
+    try {
+      // 1. 创建玩家记录（使用 Repository）
+      // 注意：PlayerData 不走 DataSaver，而是通过 PlayerRepository 直接操作数据库
+      await this._playerRepo.CreatePlayer(userID, nickname, color);
+      
+      // 2. 标记角色已创建
+      await this._accountRepo.UpdateRoleCreated(userID, true);
+
+      // 3. 生成新会话
+      const ip = session.Address || '127.0.0.1';
+      const sessionInfo = await this._sessionRepo.CreateSession(userID, ip, 1);
+
+      Logger.Info(`[LoginManager] 创建玩家成功: userID=${userID}, nick=${nickname}, color=${color}`);
+      const proto = new CreateRoleRspProto().setSession(sessionInfo.sessionKey);
+      this.sendProto(session, userID, proto);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      Logger.Error(`[LoginManager] 创建玩家失败: ${userID}`, error);
+      this.sendProto(session, userID, new CreateRoleRspProto().setResult(1));
+    }
+  }
+
+  /**
+   * 玩家登出
+   */
+  public async HandleLogout(userID: number): Promise<void> {
+    try {
+      await this._sessionRepo.InvalidateAllByAccountId(userID);
+      Logger.Info(`[LoginManager] 玩家登出: userID=${userID}`);
+    } catch (err) {
+      const error = err instanceof Error ? err : new Error(String(err));
+      Logger.Error(`[LoginManager] 登出处理失败: ${userID}`, error);
+    }
+  }
+}
